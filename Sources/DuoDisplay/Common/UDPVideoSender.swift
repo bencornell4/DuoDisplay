@@ -41,6 +41,25 @@ final class UDPVideoSender {
     /// Test hook: return true to drop chunk `index` of frame `frameId`.
     var dropFilter: ((UInt32, Int) -> Bool)?
 
+    /// Pacing for links that drop bursts (Wi-Fi, Ethernet through a switch): datagrams leave at
+    /// most at this rate, with a short burst allowance. 0 = off (Thunderbolt: send at line rate).
+    /// Set before the first send(); read only from send()'s thread.
+    var paceBytesPerSecond: Double = 0
+    private static let paceBurstNs: UInt64 = 1_500_000
+    private var paceNextNs: UInt64 = 0
+
+    /// Waits until `bytes` more may leave without exceeding the pacing rate.
+    @inline(__always)
+    private func pace(_ bytes: Int) {
+        guard paceBytesPerSecond > 0 else { return }
+        let now = hostTimeNs()
+        paceNextNs = max(paceNextNs, now) &+ UInt64(Double(bytes) * 1e9 / paceBytesPerSecond)
+        let ahead = paceNextNs &- now
+        if paceNextNs > now, ahead > Self.paceBurstNs {
+            usleep(useconds_t((ahead - Self.paceBurstNs) / 1_000))
+        }
+    }
+
     init(host: NWEndpoint.Host, port: UInt16, session: UInt8, datagramSize: Int, interface: NWInterface?,
          sealer: MediaSealer, magic: UInt8 = DD.magic) {
         self.session = session
@@ -138,6 +157,7 @@ final class UDPVideoSender {
                     func transmit(_ lo: Int, _ hi: Int) {
                         for i in lo..<hi where lengths[i] > 0 {
                             if let dropFilter, dropFilter(id, i) { continue }
+                            self.pace(lengths[i])
                             var iov = iovec(iov_base: slots + i * slotSize, iov_len: lengths[i])
                             withUnsafeMutablePointer(to: &iov) { iovPointer in
                                 msg.msg_iov = iovPointer

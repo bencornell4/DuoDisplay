@@ -38,13 +38,19 @@ final class StreamPipeline {
 
     init(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrateMbps: Double,
          host: NWEndpoint.Host, port: UInt16, session: UInt8, datagramSize: Int, interface: NWInterface?,
-         sealer: MediaSealer) throws {
+         sealer: MediaSealer, paceMbps: Double = 0, lowLatencyRateControl: Bool? = nil) throws {
         self.width = width
         self.height = height
         self.fps = fps
-        encoder = try VideoEncoder(codec: codec, width: width, height: height, fps: fps, bitrateMbps: bitrateMbps)
+        if let lowLatencyRateControl {
+            encoder = try VideoEncoder(codec: codec, width: width, height: height, fps: fps, bitrateMbps: bitrateMbps,
+                                       lowLatencyRateControl: lowLatencyRateControl)
+        } else {
+            encoder = try VideoEncoder(codec: codec, width: width, height: height, fps: fps, bitrateMbps: bitrateMbps)
+        }
         sender = UDPVideoSender(host: host, port: port, session: session, datagramSize: datagramSize, interface: interface,
                                 sealer: sealer)
+        sender.paceBytesPerSecond = max(0, paceMbps) * 1_000_000 / 8
     }
 
     func start(displayID: CGDirectDisplayID, showsCursor: Bool) async throws {

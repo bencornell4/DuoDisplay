@@ -778,6 +778,15 @@ final class SenderSession: ObservableObject {
         }
     }
 
+    /// Bitrate cap and pacing ceiling without Thunderbolt. Override for tuning with
+    /// `defaults write <bundle id> net.maxMbps -float 60` / `net.paceMbps`.
+    static var networkMaxBitrateMbps: Double {
+        let v = UserDefaults.standard.double(forKey: "net.maxMbps"); return v > 0 ? v : 40
+    }
+    static var networkPaceCeilingMbps: Double {
+        let v = UserDefaults.standard.double(forKey: "net.paceMbps"); return v > 0 ? v : 200
+    }
+
     /// Encoder + sender for a stream: the chosen codec, falling back to HEVC where ProRes cannot work.
     private func makePipeline(width: Int, height: Int, fps: Int, host: NWEndpoint.Host, port: UInt16, session: UInt8,
                               datagram: Int, interface: NWInterface?, sealer: MediaSealer, onThunderbolt: Bool,
@@ -789,10 +798,23 @@ final class SenderSession: ObservableObject {
             if !onThunderbolt { codec = .hevc; codecNote = " (ProRes needs Thunderbolt)" }
             else if !receiverProRes { codec = .hevc; codecNote = " (iMac can’t do ProRes, update DuoDisplay there)" }
         }
+        // Without Thunderbolt (Wi-Fi, Ethernet): cap the bitrate, smooth frame sizes with the
+        // encoder's low-latency rate control and pace the datagrams, so keyframes are not lost
+        // in a burst the link cannot absorb.
+        var bitrate = settings.bitrateMbps
+        var paceMbps = 0.0
+        var lowLatency: Bool? = nil
+        if !onThunderbolt {
+            bitrate = min(bitrate, Self.networkMaxBitrateMbps)
+            paceMbps = min(max(bitrate * 3, 60), Self.networkPaceCeilingMbps)
+            lowLatency = true
+            codecNote += " · network mode, ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
+        }
         func make(_ codec: VideoCodec) throws -> StreamPipeline {
             try StreamPipeline(codec: codec, width: width, height: height, fps: fps,
-                               bitrateMbps: settings.bitrateMbps, host: host, port: port,
-                               session: session, datagramSize: datagram, interface: interface, sealer: sealer)
+                               bitrateMbps: bitrate, host: host, port: port,
+                               session: session, datagramSize: datagram, interface: interface, sealer: sealer,
+                               paceMbps: paceMbps, lowLatencyRateControl: lowLatency)
         }
         var pipeline: StreamPipeline
         do {

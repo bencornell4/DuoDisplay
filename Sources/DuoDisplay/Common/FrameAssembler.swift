@@ -9,9 +9,13 @@ final class FrameAssembler {
         var chunks: [Data?]
         var received = 0
         let firstSeenNs: UInt64
+        /// Last chunk arrival. A frame still receiving chunks is not stale, even if it is large and
+        /// the link is slow (a keyframe over Wi-Fi can take longer than `staleAfterNs` in total).
+        var lastSeenNs: UInt64
         init(count: Int, now: UInt64) {
             chunks = Array(repeating: nil, count: count)
             firstSeenNs = now
+            lastSeenNs = now
         }
     }
 
@@ -22,10 +26,14 @@ final class FrameAssembler {
 
     private var pending: [UInt32: Pending] = [:]
     private var lastCompleted: UInt32?
+    /// Gap since the last chunk after which an incomplete frame is given up.
     private let staleAfterNs: UInt64
+    /// Upper bound for a frame that keeps trickling in, so a lost chunk cannot stall forever.
+    private let maxAgeNs: UInt64
 
-    init(staleAfterMs: Double = 50) {
+    init(staleAfterMs: Double = 50, maxAgeMs: Double = 500) {
         staleAfterNs = UInt64(staleAfterMs * 1_000_000)
+        maxAgeNs = UInt64(max(maxAgeMs, staleAfterMs) * 1_000_000)
     }
 
     func reset() {
@@ -63,6 +71,7 @@ final class FrameAssembler {
         guard entry.chunks.count == count, entry.chunks[index] == nil else { return }
         entry.chunks[index] = Data(body)
         entry.received += 1
+        entry.lastSeenNs = now
 
         if entry.received == count {
             pending[frameId] = nil
@@ -93,7 +102,8 @@ final class FrameAssembler {
     func expireStale(now: UInt64) {
         guard !pending.isEmpty else { return }
         var expired = false
-        for (id, entry) in pending where now &- entry.firstSeenNs > staleAfterNs {
+        for (id, entry) in pending
+        where now &- entry.lastSeenNs > staleAfterNs || now &- entry.firstSeenNs > maxAgeNs {
             pending[id] = nil
             expired = true
         }

@@ -56,6 +56,9 @@ BUNDLE_ID="${BUNDLE_ID:-local.duodisplay.DuoDisplay}"
 CAMERA_ID="$BUNDLE_ID.CameraExtension"
 
 ARCH_ARGS=()
+# UNIVERSAL=1 (default): Apple silicon + Intel, so the same build runs on an Intel display Mac.
+# UNIVERSAL=0 builds for this Mac only (faster).
+if [[ "${UNIVERSAL:-1}" == 1 ]]; then ARCH_ARGS=(--arch arm64 --arch x86_64); fi
 # Hardened runtime for every build, not only releases: without it any other program of this user
 # could start DuoDisplay with DYLD_INSERT_LIBRARIES and use its permissions (Accessibility, Screen
 # Recording, camera, microphone) and its pairing key.
@@ -64,8 +67,24 @@ if [[ $RELEASE == 1 ]]; then
     ARCH_ARGS=(--arch arm64 --arch x86_64)   # Intel iMacs are common Target Display Mode hosts
     CS_FLAGS=(--options runtime --timestamp)  # secure timestamp: required for notarization
 fi
-swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
-BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
+XCBUILD=/Library/Developer/SharedFrameworks/XCBuild.framework/Versions/A/Support/xcbuild
+if [[ ${#ARCH_ARGS[@]} -gt 0 && ! -x "$XCBUILD" ]]; then
+    # Multi-arch `swift build` needs Xcode's xcbuild. With only the Command Line Tools, build each
+    # architecture on its own and merge the executables with lipo.
+    BIN_DIR=".build/universal-release"
+    mkdir -p "$BIN_DIR"
+    for product in DuoDisplay DuoDisplayCamera; do
+        parts=()
+        for arch in arm64 x86_64; do
+            swift build -c release --triple "$arch-apple-macosx14.0" --product "$product"
+            parts+=("$(swift build -c release --triple "$arch-apple-macosx14.0" --show-bin-path)/$product")
+        done
+        lipo -create "${parts[@]}" -output "$BIN_DIR/$product"
+    done
+else
+    swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+    BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
+fi
 
 # SwiftPM writes the deployment target (14.0) into the binary as its SDK version as well. macOS then
 # runs the app in compatibility mode with the pre-Liquid Glass look (old window buttons, title bar
