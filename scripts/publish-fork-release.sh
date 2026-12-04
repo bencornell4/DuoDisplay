@@ -26,7 +26,8 @@ VERSION="$BASE.0.$N"
 echo "▶︎ Publishing $VERSION to $REPO"
 
 VERSION="$VERSION" BUILD_NUMBER="$(git rev-list --count HEAD)" UPDATE_REPO="$REPO" ./build.sh
-codesign -dvv build/DuoDisplay.app 2>&1 | grep -q 'Authority=DuoDisplay Local Signing' \
+SIG="$(codesign -dvv build/DuoDisplay.app 2>&1 || true)"   # not piped into grep -q: SIGPIPE + pipefail
+[[ "$SIG" == *"Authority=DuoDisplay Local Signing"* ]] \
     || { echo "✗ build is not signed with DuoDisplay Local Signing"; exit 1; }
 
 ZIP="build/DuoDisplay-$VERSION.zip"
