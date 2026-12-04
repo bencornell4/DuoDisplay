@@ -212,6 +212,35 @@ final class SenderSession: ObservableObject {
             controlSettingsChanged()
         }
         autoConnectIfPossible()
+        upgradeToThunderboltIfPossible()
+    }
+
+    /// When Thunderbolt was first seen while connected over another link (nil: not waiting).
+    private var thunderboltSeenSince: Date?
+
+    /// Connected over Wi-Fi/Ethernet and the cable is plugged in again: reconnect over Thunderbolt,
+    /// keeping the mode. Waits until Thunderbolt has been reachable for a moment (two polls), so a
+    /// link that is still coming up does not cost a failed reconnect. Not during picture-in-picture.
+    private func upgradeToThunderboltIfPossible() {
+        guard started, isConnected, !pipStreaming, let connection,
+              let receiver = receivers.first(where: { $0.name == receiverName }),
+              receiver.thunderboltInterface != nil else {
+            thunderboltSeenSince = nil
+            return
+        }
+        let current = connection.currentPath?.availableInterfaces.first
+        if let current, NetInfo.isThunderbolt(current.name, tbNames: NetInfo.thunderboltNames()) {
+            thunderboltSeenSince = nil
+            return
+        }
+        guard let since = thunderboltSeenSince else {
+            thunderboltSeenSince = Date()
+            return
+        }
+        guard Date().timeIntervalSince(since) >= 1.5 else { return }
+        thunderboltSeenSince = nil
+        ddLog.notice("Thunderbolt to \(receiver.name, privacy: .public) is available again: reconnecting over it")
+        connect(to: receiver, initialMode: mode, isAuto: true)
     }
 
     /// The iMac can inject input through the picture-in-picture window (permission and setting).
