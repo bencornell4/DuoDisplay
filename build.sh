@@ -99,6 +99,8 @@ cp "$BIN_DIR/DuoDisplay" "$APP/Contents/MacOS/DuoDisplay"
 stamp_sdk "$APP/Contents/MacOS/DuoDisplay"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP/Contents/Info.plist"
+# UPDATE_REPO=owner/repo: "Check for Updates" uses that repository's releases (a fork's own builds).
+[[ -n "${UPDATE_REPO:-}" ]] && plutil -replace DDUpdateRepository -string "$UPDATE_REPO" "$APP/Contents/Info.plist"
 [[ -n "${VERSION:-}" ]] && plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 [[ -n "${BUILD_NUMBER:-}" ]] && plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Contents/Info.plist"
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
@@ -126,7 +128,23 @@ if [[ -n "${SIGN_IDENTITY:-}" ]]; then
     SIGNED_WITH="$SIGN_IDENTITY"
 elif [[ -f "$KEYCHAIN" && -f "$KEYCHAIN_PW_FILE" ]]; then
     security unlock-keychain -p "$(cat "$KEYCHAIN_PW_FILE")" "$KEYCHAIN"
-    SIGN_ARGS=(--keychain "$KEYCHAIN" --sign "$LOCAL_IDENTITY")
+    # codesign only finds identities in keychains on the search list: add ours for this build and
+    # restore the user's list afterwards.
+    SAVED_KEYCHAINS=()
+    RESTORE_KEYCHAINS=0
+    restore_keychains() { [[ $RESTORE_KEYCHAINS == 1 ]] && security list-keychains -d user -s "${SAVED_KEYCHAINS[@]}"; return 0; }
+    while IFS= read -r k; do k="${k#"${k%%[![:space:]]*}"}"; k="${k#\"}"; SAVED_KEYCHAINS+=("${k%\"}"); done \
+        < <(security list-keychains -d user)
+    if [[ " ${SAVED_KEYCHAINS[*]} " != *" $KEYCHAIN "* ]]; then
+        security list-keychains -d user -s "${SAVED_KEYCHAINS[@]}" "$KEYCHAIN"
+        RESTORE_KEYCHAINS=1
+        trap restore_keychains EXIT
+    fi
+    # A self-signed certificate is not trusted, so codesign doesn't find it by name: sign with its
+    # SHA-1 fingerprint instead (trust is not needed for a valid, stable signature).
+    LOCAL_HASH="$(security find-identity -p codesigning "$KEYCHAIN" \
+        | awk -v n="\"$LOCAL_IDENTITY\"" 'index($0, n) {print $2; exit}')"
+    SIGN_ARGS=(--keychain "$KEYCHAIN" --sign "${LOCAL_HASH:-$LOCAL_IDENTITY}")
     SIGNED_WITH="$LOCAL_IDENTITY (stable: permissions survive rebuilds)"
 else
     SIGN_ARGS=(--sign -)
@@ -173,7 +191,7 @@ sed -e "s/__BUNDLE_ID__/$BUNDLE_ID/g" -e "s/__TEAM_ID__/$EXT_TEAM/g" \
     Plugins/CameraExtension/Info.plist > "$EXT/Contents/Info.plist"
 
 TMP_ENT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ENT"' EXIT
+trap 'rm -rf "$TMP_ENT"; declare -F restore_keychains >/dev/null && restore_keychains' EXIT
 sed -e "s/__BUNDLE_ID__/$BUNDLE_ID/g" -e "s/__TEAM_ID__/$EXT_TEAM/g" \
     Plugins/CameraExtension/CameraExtension.entitlements > "$TMP_ENT/camera.entitlements"
 

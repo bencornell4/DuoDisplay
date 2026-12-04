@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Security
 
 /// "Check for Updates" in the window: asks GitHub for the latest release, and if it is newer,
@@ -10,7 +11,12 @@ import Security
 final class Updater: ObservableObject {
     static let shared = Updater()
 
-    static let repository = "LB26121/DuoDisplay"
+    /// GitHub repository whose releases are checked. A fork's build sets `DDUpdateRepository` in
+    /// Info.plist (build.sh: UPDATE_REPO=owner/repo) so it updates from the fork's releases.
+    static let repository: String = {
+        let custom = Bundle.main.object(forInfoDictionaryKey: "DDUpdateRepository") as? String ?? ""
+        return custom.contains("/") ? custom : "LB26121/DuoDisplay"
+    }()
 
     struct Release: Equatable {
         let version: String
@@ -35,12 +41,33 @@ final class Updater: ObservableObject {
 
     /// Developer ID team of the running app; nil for local and ad-hoc builds.
     private let teamID = Updater.ownTeamID()
+    /// SHA-1 of the leaf certificate for builds signed with a stable self-signed certificate
+    /// (build.sh "DuoDisplay Local Signing"); nil for Developer ID and ad-hoc builds.
+    private let pinnedCertificate = Updater.ownTeamID() == nil ? Updater.ownLeafCertificateSHA1() : nil
     private var download: URLSessionDownloadTask?
     private var progressObservation: NSKeyValueObservation?
 
+    /// Code requirement an update must satisfy: same team (Developer ID) or the very same
+    /// certificate (self-signed fork builds); always the same bundle ID. nil: can't self-update.
+    private var updateRequirement: String? {
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        if let teamID {
+            return """
+                anchor apple generic and identifier "\(bundleID)" \
+                and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+                and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+                and certificate leaf[subject.OU] = "\(teamID)"
+                """
+        }
+        if let pinnedCertificate {
+            return "identifier \"\(bundleID)\" and certificate leaf = H\"\(pinnedCertificate)\""
+        }
+        return nil
+    }
+
     /// Why this copy can't replace itself, or nil if it can.
     var selfUpdateBlocker: String? {
-        guard teamID != nil else {
+        guard updateRequirement != nil else {
             return "This is an own build, so it can’t update itself. Download the new version or rebuild it."
         }
         let parent = Bundle.main.bundleURL.deletingLastPathComponent().path
@@ -197,9 +224,9 @@ final class Updater: ObservableObject {
             state = .failed(error.message)
         case .success(let zip):
             state = .installing(release)
-            let team = self.teamID
+            let requirement = self.updateRequirement
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let outcome = Result { try Self.install(zip: zip, version: release.version, teamID: team) }
+                let outcome = Result { try Self.install(zip: zip, version: release.version, requirement: requirement) }
                 try? FileManager.default.removeItem(at: zip.deletingLastPathComponent())
                 DispatchQueue.main.async {
                     switch outcome {
@@ -214,8 +241,8 @@ final class Updater: ObservableObject {
 
     /// Unzips next to the app (same volume, so the swap is atomic), verifies the signature and
     /// version, then exchanges the bundles.
-    private static func install(zip: URL, version: String, teamID: String?) throws {
-        guard let teamID else { throw UpdateError("This build can’t update itself.") }
+    private static func install(zip: URL, version: String, requirement: String?) throws {
+        guard let requirement else { throw UpdateError("This build can’t update itself.") }
         let fm = FileManager.default
         let appURL = Bundle.main.bundleURL
         let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
@@ -233,7 +260,7 @@ final class Updater: ObservableObject {
         guard fm.fileExists(atPath: newApp.appendingPathComponent("Contents/Info.plist").path) else {
             throw UpdateError("The update doesn’t contain DuoDisplay.app.")
         }
-        try verifySignature(of: newApp, teamID: teamID)
+        try verifySignature(of: newApp, requirement: requirement)
 
         let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist"))
         let newVersion = info?["CFBundleShortVersionString"] as? String ?? ""
@@ -254,19 +281,12 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// Valid, unmodified, signed with a Developer ID of the same team and the same bundle ID.
-    private static func verifySignature(of app: URL, teamID: String) throws {
+    /// Valid, unmodified, and satisfying `requirement` (same team or same certificate, same bundle ID).
+    private static func verifySignature(of app: URL, requirement text: String) throws {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else {
             throw UpdateError("The update is not signed.")
         }
-        let bundleID = Bundle.main.bundleIdentifier ?? ""
-        let text = """
-            anchor apple generic and identifier "\(bundleID)" \
-            and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
-            and certificate leaf[subject.OU] = "\(teamID)"
-            """
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess else {
             throw UpdateError("Could not check the signature.")
@@ -291,6 +311,21 @@ final class Updater: ObservableObject {
             ddLog.error("Update installed, but relaunch failed: \(error.localizedDescription, privacy: .public)")
         }
         NSApp.terminate(nil)
+    }
+
+    /// SHA-1 (hex) of the running app's leaf signing certificate; nil if ad-hoc signed.
+    private static func ownLeafCertificateSHA1() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certs.first else { return nil }
+        let der = SecCertificateCopyData(leaf) as Data
+        return Insecure.SHA1.hash(data: der).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Team identifier from the running app's signature, if it is a Developer ID signature.
