@@ -21,7 +21,7 @@ struct UpdateSection: View {
         case .idle:
             StatusRow(symbol: "arrow.down.circle.fill", color: .gray,
                       title: "DuoDisplay \(updater.currentVersion)",
-                      detail: "Build \(updater.currentBuild)") {
+                      detail: "Build \(updater.currentBuild) · updates from \(Updater.repository)") {
                 Button("Check for Updates") { updater.check() }
             }
 
