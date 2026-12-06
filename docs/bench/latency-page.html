@@ -57,6 +57,12 @@
     requestAnimationFrame(tick);
   }
   requestAnimationFrame(tick);
+  // page.html#load: unattended load for scripts/wifi-sweep.sh – scrolling text, and the square
+  // flips twice a second (like the typing scene).
+  if (location.hash === '#load') {
+    scrolling = true; scroll.style.display = 'block';
+    setInterval(() => { white = !white; flash.style.background = white ? '#fff' : '#000'; }, 500);
+  }
 </script>
 </body>
 </html>

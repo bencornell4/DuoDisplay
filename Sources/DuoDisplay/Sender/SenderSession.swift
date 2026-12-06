@@ -108,6 +108,9 @@ final class SenderSession: ObservableObject {
     let media = MediaHub()
     let pairingPrompt = PairingPrompt()
     private var pairingObserver: NSObjectProtocol?
+    /// Tuning: `defaults write …` then post "local.duodisplay.retune" (scripts/wifi-sweep.sh) to
+    /// restart the stream with the new settings without opening the settings window.
+    private var retuneObserver: NSObjectProtocol?
 
     var isConnected: Bool { if case .connected = phase { return true } else { return false } }
     var isBusy: Bool {
@@ -184,6 +187,19 @@ final class SenderSession: ObservableObject {
             pairingObserver = NotificationCenter.default.addObserver(forName: PairingStore.didChange, object: nil,
                                                                      queue: .main) { [weak self] _ in
                 self?.pairedName = PairingStore.shared.peer?.name
+            }
+        }
+        if retuneObserver == nil {
+            retuneObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("local.duodisplay.retune"), object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                if self.isConnected && self.mode != .display {
+                    ddLog.notice("Retune requested: switching to display mode")
+                    self.setMode(.display)
+                } else {
+                    ddLog.notice("Retune requested: restarting the stream with the current settings")
+                    self.settingsChanged(qualityChanged: true)
+                }
             }
         }
         media.start()
@@ -826,6 +842,10 @@ final class SenderSession: ObservableObject {
     static var networkPaceCeilingMbps: Double {
         let v = UserDefaults.standard.double(forKey: "net.paceMbps"); return v > 0 ? v : 200
     }
+    /// Low-latency rate control without Thunderbolt. On unless `net.llrc -bool false` (for tuning).
+    static var networkLowLatencyRateControl: Bool {
+        UserDefaults.standard.object(forKey: "net.llrc") as? Bool ?? true
+    }
     /// Adaptive bitrate, pacing and FEC without Thunderbolt (NetworkAdaptation). On unless
     /// `defaults write <bundle id> net.adaptive -bool false` (then: the fixed 1.5.0.x network mode).
     static var networkAdaptive: Bool {
@@ -853,7 +873,7 @@ final class SenderSession: ObservableObject {
         if !onThunderbolt {
             bitrate = min(bitrate, Self.networkMaxBitrateMbps)
             paceMbps = min(max(bitrate * 3, 60), Self.networkPaceCeilingMbps)
-            lowLatency = true
+            lowLatency = Self.networkLowLatencyRateControl
             if Self.networkAdaptive {
                 var c = NetworkAdaptation.Config()
                 c.ceilingMbps = bitrate
