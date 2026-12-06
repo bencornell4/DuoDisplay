@@ -1,6 +1,7 @@
 import Foundation
 import VideoToolbox
 import CoreMedia
+import os
 
 /// Hardware video encoder configured for minimum latency:
 /// real-time mode, no B-frames, no frame delay, keyframes only on demand (ProRes: every frame).
@@ -12,6 +13,14 @@ final class VideoEncoder {
     let codec: VideoCodec
     private(set) var lowLatencyMode = false
     private(set) var hardware = true
+    /// What VideoToolbox actually picked (kVTCompressionPropertyKey_EncoderID), e.g.
+    /// "com.apple.videotoolbox.videoencoder.ave.hevc"; nil if it does not say.
+    private(set) var encoderID: String?
+    /// Low-latency rate control was asked for but the encoder refused it (fell back to normal).
+    private(set) var lowLatencyRefused = false
+    private(set) var bitrateMbps: Double
+    /// Frames VideoToolbox accepted but produced no output for (dropped, e.g. by data rate limits).
+    let droppedFrames = OSAllocatedUnfairLock(initialState: 0)
     private var session: VTCompressionSession?
     private var forceKeyframeNext = true   // touched only on the capture queue
 
@@ -22,6 +31,7 @@ final class VideoEncoder {
     init(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrateMbps: Double,
          lowLatencyRateControl: Bool = ProcessInfo.processInfo.environment["DD_LLRC"] != nil) throws {
         self.codec = codec
+        self.bitrateMbps = bitrateMbps
         var created: VTCompressionSession?
         var status: OSStatus = -1
         for lowLatency in (lowLatencyRateControl && !codec.isIntraOnly ? [true, false] : [false]) {
@@ -35,6 +45,7 @@ final class VideoEncoder {
                 outputCallback: nil, refcon: nil, compressionSessionOut: &created)
             if status == noErr, created != nil { lowLatencyMode = lowLatency; break }
         }
+        lowLatencyRefused = lowLatencyRateControl && !codec.isIntraOnly && !lowLatencyMode
         guard status == noErr, let session = created else {
             throw DDError("Could not create video encoder (\(codec.label) \(width)×\(height)): \(status)")
         }
@@ -67,6 +78,32 @@ final class VideoEncoder {
            let flag = usingHardware as? Bool {
             hardware = flag
         }
+        var id: CFTypeRef?
+        if VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_EncoderID, allocator: nil, valueOut: &id) == noErr {
+            encoderID = id as? String
+        }
+    }
+
+    /// One line for logs and the stream details: codec, encoder, rate control.
+    var telemetry: String {
+        var s = "\(codec.label) \(hardware ? "hardware" : "SOFTWARE") encoder"
+        if let encoderID { s += " \(encoderID.replacingOccurrences(of: "com.apple.videotoolbox.videoencoder.", with: ""))" }
+        if lowLatencyMode { s += ", low-latency rate control" }
+        if lowLatencyRefused { s += ", low-latency rate control refused" }
+        return s
+    }
+
+    /// Changes the target bitrate of the running encoder (call on the capture queue).
+    /// No-op for intra-only codecs. Returns false if VideoToolbox rejected it.
+    @discardableResult
+    func setBitrate(_ mbps: Double) -> Bool {
+        guard let session, !codec.isIntraOnly else { return false }
+        let bitrate = Int(mbps * 1_000_000)
+        let a = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        let b = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
+                                     value: [NSNumber(value: Double(bitrate) / 8 * 1.5), NSNumber(value: 1.0)] as CFArray)
+        if a == noErr { bitrateMbps = mbps }
+        return a == noErr && b == noErr
     }
 
     deinit { invalidate() }
@@ -77,8 +114,31 @@ final class VideoEncoder {
         VTCompressionSessionInvalidate(session)
     }
 
-    /// Call on the capture queue.
-    func requestKeyframe() { forceKeyframeNext = true }
+    /// Call on the capture queue. `minQP`: make this keyframe coarse (and small) by raising the
+    /// encoder's minimum frame QP for it alone – the following P-frames sharpen the picture again.
+    /// For recovery keyframes on slow links: a full-quality keyframe is 25–60 P-frames' worth.
+    func requestKeyframe(minQP: Int? = nil) {
+        forceKeyframeNext = true
+        keyframeMinQP = minQP
+    }
+    private var keyframeMinQP: Int?
+    private var minQPRaised = false
+    /// The session's own minimum QP before we raised it (restored after the keyframe).
+    private lazy var defaultMinQP: NSNumber? = {
+        guard let session else { return nil }
+        var v: CFTypeRef?
+        return VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, allocator: nil, valueOut: &v) == noErr
+            ? v as? NSNumber : nil
+    }()
+
+    /// Probes long-term reference support (keyframe-free loss recovery): enables LTR and reports
+    /// whether VideoToolbox accepted it. Before the first frame only.
+    func enableLTR() -> Bool {
+        guard let session else { return false }
+        return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue) == noErr
+    }
+    /// Frames carrying an LTR acknowledgement token so far (only with enableLTR()).
+    let ltrTokens = OSAllocatedUnfairLock(initialState: 0)
 
     /// Called on VideoToolbox' output thread after every submitted frame (encoded or dropped).
     var onFrameDone: (() -> Void)?
@@ -88,9 +148,22 @@ final class VideoEncoder {
     func encode(_ pixelBuffer: CVPixelBuffer, captureNs: UInt64) -> Bool {
         guard let session else { return false }
         var properties: CFDictionary?
+        if minQPRaised {
+            minQPRaised = false
+            // The default is -1 ("not set"), but writing -1 back mid-stream left the raised limit in
+            // force (measured: quality stayed at the keyframe's level). An explicit 1 = no real limit.
+            let restore = (defaultMinQP?.intValue ?? -1) > 0 ? defaultMinQP! : NSNumber(value: 1)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: restore)
+        }
         if forceKeyframeNext {
             forceKeyframeNext = false
             properties = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+            if let qp = keyframeMinQP {
+                keyframeMinQP = nil
+                _ = defaultMinQP
+                minQPRaised = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+                                                   value: NSNumber(value: qp)) == noErr
+            }
         }
         let submitted = hostTimeNs()
         let pts = CMTime(value: CMTimeValue(submitted), timescale: 1_000_000_000)
@@ -101,6 +174,8 @@ final class VideoEncoder {
             guard let self else { return }
             if status == noErr, let sampleBuffer {
                 self.emit(sampleBuffer, captureNs: captureNs, encodeNs: hostTimeNs() &- submitted)
+            } else {
+                self.droppedFrames.withLock { $0 += 1 }
             }
             self.onFrameDone?()
         }
@@ -113,9 +188,11 @@ final class VideoEncoder {
 
     private func emit(_ sampleBuffer: CMSampleBuffer, captureNs: UInt64, encodeNs: UInt64) {
         var keyframe = true
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]],
-           let notSync = attachments.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool {
-            keyframe = !notSync
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]] {
+            if let notSync = attachments.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool { keyframe = !notSync }
+            if attachments.first?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken as String] != nil {
+                ltrTokens.withLock { $0 += 1 }
+            }
         }
         var parameterSets: [Data] = []
         if keyframe, let format = CMSampleBufferGetFormatDescription(sampleBuffer) {

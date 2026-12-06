@@ -371,6 +371,16 @@ final class SenderSession: ObservableObject {
                     DispatchQueue.main.async { self.setMode(requested) }
                 }
             case .stats:
+                // Network streams adapt bitrate, pacing and FEC to the receiver's report (Thunderbolt: no-op).
+                if let pipeline = self.pipelineBox.withLock({ $0 }), pipeline.adaptive {
+                    let decision = pipeline.handleReceiverReport(NetworkAdaptation.Report(
+                        lostFrames: message.lost ?? 0, latencyMs: message.latencyMs, latencyMaxMs: message.latencyMaxMs,
+                        fps: message.fps ?? 0, fecRecovered: message.fecRecovered ?? 0))
+                    if let decision, decision != .hold {
+                        let t = pipeline.tuning
+                        ddLog.notice("Adaptive: \(String(describing: decision), privacy: .public) → \(t.bitrateMbps, format: .fixed(precision: 1)) Mbit/s, paced \(t.paceMbps, format: .fixed(precision: 0)), FEC \(Int(t.fecRatio * 100)) % (lost \(message.lost ?? 0), latency \(message.latencyMs ?? -1, format: .fixed(precision: 1)) ms)")
+                    }
+                }
                 DispatchQueue.main.async { self.remoteStats = message }
             case .mediaStatus:
                 DispatchQueue.main.async { self.media.handleStatus(message.text) }
@@ -743,7 +753,7 @@ final class SenderSession: ObservableObject {
             (pipeline, codec, codecNote) = try makePipeline(
                 width: width, height: height, fps: fps, host: host, port: udpPort, session: session,
                 datagram: datagram, interface: pathInterface, sealer: sealer, onThunderbolt: onThunderbolt,
-                receiverProRes: info.proRes == true)
+                receiverProRes: info.proRes == true, receiverFEC: (info.fec ?? 0) >= FEC.version)
         } catch {
             statsLine = error.localizedDescription
             stopStream()
@@ -772,11 +782,12 @@ final class SenderSession: ObservableObject {
         let link = pathInterface.map { iface -> String in
             onThunderbolt ? "Thunderbolt (\(iface.name))" : iface.name
         } ?? "?"
-        ddLog.notice("Stream starting: \(width)×\(height) @ \(fps) Hz, \(codec.label, privacy: .public)\(codecNote, privacy: .public), local pointer \(localCursor)")
+        ddLog.notice("Stream starting: \(width)×\(height) @ \(fps) Hz, \(codec.label, privacy: .public)\(codecNote, privacy: .public), local pointer \(localCursor) · \(pipeline.encoderTelemetry, privacy: .public)")
         let rate = codec.isIntraOnly ? "Bitrate automatisch" : "\(Int(settings.bitrateMbps)) Mbit/s"
         detailBase = "\(width)×\(height) @ \(fps) Hz · \(codec.label)\(codecNote) · \(rate) · \(link) · \(datagram) B/packet"
             + (localCursor ? " · local pointer" : "")
             + (pipeline.hardwareEncoder ? "" : " · ⚠︎ software encoder")
+            + (pipeline.adaptive ? " · \(pipeline.encoderTelemetry)" : "")
         detailLine = detailText()
 
         Task {
@@ -815,11 +826,16 @@ final class SenderSession: ObservableObject {
     static var networkPaceCeilingMbps: Double {
         let v = UserDefaults.standard.double(forKey: "net.paceMbps"); return v > 0 ? v : 200
     }
+    /// Adaptive bitrate, pacing and FEC without Thunderbolt (NetworkAdaptation). On unless
+    /// `defaults write <bundle id> net.adaptive -bool false` (then: the fixed 1.5.0.x network mode).
+    static var networkAdaptive: Bool {
+        UserDefaults.standard.object(forKey: "net.adaptive") as? Bool ?? true
+    }
 
     /// Encoder + sender for a stream: the chosen codec, falling back to HEVC where ProRes cannot work.
     private func makePipeline(width: Int, height: Int, fps: Int, host: NWEndpoint.Host, port: UInt16, session: UInt8,
                               datagram: Int, interface: NWInterface?, sealer: MediaSealer, onThunderbolt: Bool,
-                              receiverProRes: Bool) throws -> (StreamPipeline, VideoCodec, String) {
+                              receiverProRes: Bool, receiverFEC: Bool = false) throws -> (StreamPipeline, VideoCodec, String) {
         // ProRes needs ~4× the data rate of HEVC and hardware on both ends; otherwise stream HEVC.
         var codec = settings.codec
         var codecNote = ""
@@ -833,17 +849,29 @@ final class SenderSession: ObservableObject {
         var bitrate = settings.bitrateMbps
         var paceMbps = 0.0
         var lowLatency: Bool? = nil
+        var adaptation: NetworkAdaptation.Config? = nil
         if !onThunderbolt {
             bitrate = min(bitrate, Self.networkMaxBitrateMbps)
             paceMbps = min(max(bitrate * 3, 60), Self.networkPaceCeilingMbps)
             lowLatency = true
-            codecNote += " · network mode, ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
+            if Self.networkAdaptive {
+                var c = NetworkAdaptation.Config()
+                c.ceilingMbps = bitrate
+                c.startMbps = min(bitrate, c.startMbps)
+                c.floorMbps = min(c.floorMbps, bitrate)
+                c.paceCeilingMbps = Self.networkPaceCeilingMbps
+                c.fecAvailable = receiverFEC
+                adaptation = c
+                codecNote += " · network mode, adaptive ≤\(Int(bitrate)) Mbit/s" + (receiverFEC ? ", FEC" : "")
+            } else {
+                codecNote += " · network mode, ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
+            }
         }
         func make(_ codec: VideoCodec) throws -> StreamPipeline {
             try StreamPipeline(codec: codec, width: width, height: height, fps: fps,
                                bitrateMbps: bitrate, host: host, port: port,
                                session: session, datagramSize: datagram, interface: interface, sealer: sealer,
-                               paceMbps: paceMbps, lowLatencyRateControl: lowLatency)
+                               paceMbps: paceMbps, lowLatencyRateControl: lowLatency, adaptation: adaptation)
         }
         var pipeline: StreamPipeline
         do {
@@ -923,7 +951,7 @@ final class SenderSession: ObservableObject {
             (pipeline, codec, codecNote) = try makePipeline(
                 width: width, height: height, fps: fps, host: host, port: udpPort, session: session,
                 datagram: datagram, interface: pathInterface, sealer: sealer, onThunderbolt: onThunderbolt,
-                receiverProRes: info.proRes == true)
+                receiverProRes: info.proRes == true, receiverFEC: (info.fec ?? 0) >= FEC.version)
         } catch {
             stopStream()
             return fail(error.localizedDescription)
@@ -1047,6 +1075,12 @@ final class SenderSession: ObservableObject {
             line += String(format: " · capture %.1f ms · to sent %.1f ms", captureMs, pipelineMs)
         }
         if s.skipped > 0 { line += " · \(s.skipped) skipped" }
+        if pipeline.adaptive {
+            let t = pipeline.tuning
+            line += String(format: " · target %.1f Mbit/s", t.bitrateMbps)
+            if t.fecRatio > 0 { line += String(format: " · FEC %.0f %%", t.fecRatio * 100) }
+            if s.keyframesSuppressed > 0 { line += " · \(s.keyframesSuppressed) repeat keyframe requests ignored" }
+        }
         if let r = remoteStats, let latency = r.latencyMs {
             line += String(format: " · capture→frame %.1f ms (max %.1f)", latency, r.latencyMaxMs ?? latency)
             if let lost = r.lost, lost > 0 { line += " · \(lost) lost" }

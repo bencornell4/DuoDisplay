@@ -19,6 +19,15 @@ if let i = CommandLine.arguments.firstIndex(of: "--piptest") {
     let args = CommandLine.arguments
     PiPSelfTest.run(output: args.indices.contains(i + 1) ? args[i + 1] : nil)
 }
+if CommandLine.arguments.contains("--fectest") {
+    exit(FECTest.run() ? 0 : 1)
+}
+if CommandLine.arguments.contains("--encoderlab") {
+    exit(EncoderLab.run() ? 0 : 1)
+}
+if CommandLine.arguments.contains("--netlab") {
+    exit(NetLab.run() ? 0 : 1)
+}
 if CommandLine.arguments.contains("--transporttest") {
     exit(TransportSelfTest.run() ? 0 : 1)
 }

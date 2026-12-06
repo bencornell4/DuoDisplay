@@ -581,10 +581,13 @@ final class ReceiverService: ObservableObject {
         info.session = sessionCounter
         info.mtu = connection?.currentPath?.availableInterfaces.first.flatMap { NetInfo.mtu(of: $0.name) } ?? 1500
         info.proRes = VTIsHardwareDecodeSupported(VideoCodec.prores.cmCodecType)
+        info.fec = FEC.version
 
         stopPiP(notifyPeer: false)   // the MacBook stops that stream itself; pipWanted stays for later
         ddLog.notice("Display mode: session \(self.sessionCounter), local pointer \(localCursor), already active \(self.mode == .display), \(pointW)×\(pointH) pt")
         pipeline.activate(session: sessionCounter) { [weak control] message in control?.send(message) }
+        pipeline.setNetworkLink(!(connection?.currentPath?.availableInterfaces.first.map {
+            NetInfo.isThunderbolt($0.name, tbNames: NetInfo.thunderboltNames()) } ?? true))
         control.send(info)
 
         // Also when already showing: the sender restarts the stream after a settings change
@@ -699,10 +702,13 @@ final class ReceiverService: ObservableObject {
         request.refreshRate = screen.maximumFramesPerSecond
         request.mtu = connection?.currentPath?.availableInterfaces.first.flatMap { NetInfo.mtu(of: $0.name) } ?? 1500
         request.proRes = VTIsHardwareDecodeSupported(VideoCodec.prores.cmCodecType)
+        request.fec = FEC.version
         request.pipExtended = pipExtended
         pipWindow.setExtended(pipExtended)
         ddLog.notice("Picture-in-picture requested: session \(self.sessionCounter), \(self.pipExtended ? "extended" : "mirrored", privacy: .public)")
         pipeline.activate(session: sessionCounter) { [weak control] message in control?.send(message) }
+        pipeline.setNetworkLink(!(connection?.currentPath?.availableInterfaces.first.map {
+            NetInfo.isThunderbolt($0.name, tbNames: NetInfo.thunderboltNames()) } ?? true))
         control.send(request)
         // The window opens once the MacBook answers with pipState (its screen size).
     }

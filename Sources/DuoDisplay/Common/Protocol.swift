@@ -20,6 +20,9 @@ enum DD {
     static let bonjourType = "_duodisplay._tcp"
     static let magic: UInt8 = 0xD7
     static let cameraMagic: UInt8 = 0xC7   // iMac camera → MacBook (same chunk header as the screen video)
+    /// Screen-video FEC parity (FEC.swift). Only sent to receivers that announce `fec` ≥ 1; older
+    /// receivers would ignore it anyway (unknown magic).
+    static let fecMagic: UInt8 = 0xD8
     static let chunkHeaderSize = 10
     static let minDatagramSize = 1200
     static let maxDatagramSize = 8900   // below macOS' default net.inet.udp.maxdgram (9216)
@@ -176,6 +179,9 @@ struct ControlMessage: Codable {
     var mtu: Int?
     /// displayInfo: the receiver can decode ProRes in hardware (nil from older versions = no).
     var proRes: Bool?
+    /// displayInfo / pipStart: the receiver understands FEC parity datagrams of this version
+    /// (FEC.version; nil = an older version without FEC).
+    var fec: Int?
     // pairing + authentication
     var deviceID: String?
     var nonce: Data?
@@ -194,6 +200,10 @@ struct ControlMessage: Codable {
     var fps: Double?
     var mbps: Double?
     var lost: Int?
+    /// stats: datagrams the receiver rebuilt from FEC parity in the last second (nil = no FEC).
+    var fecRecovered: Int?
+    /// stats: keyframes the receiver asked for in the last second.
+    var keyframeRequests: Int?
 
     init(_ kind: Kind) { self.kind = kind }
 }

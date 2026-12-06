@@ -38,22 +38,41 @@ final class UDPVideoSender {
     }
     private let socket = OSAllocatedUnfairLock(initialState: Socket())
 
-    /// Test hook: return true to drop chunk `index` of frame `frameId`.
+    /// Test hook: return true to drop chunk `index` of frame `frameId` (parity datagram g: index -1 - g).
     var dropFilter: ((UInt32, Int) -> Bool)?
 
     /// Pacing for links that drop bursts (Wi-Fi, Ethernet through a switch): datagrams leave at
     /// most at this rate, with a short burst allowance. 0 = off (Thunderbolt: send at line rate).
-    /// Set before the first send(); read only from send()'s thread.
-    var paceBytesPerSecond: Double = 0
+    /// Any thread; takes effect with the next frame.
+    var paceBytesPerSecond: Double {
+        get { tuning.withLock { $0.pace } }
+        set { tuning.withLock { $0.pace = max(0, newValue) } }
+    }
+    /// FEC parity per data datagram (FEC.swift), 0 = off (Thunderbolt, receivers without FEC).
+    /// Any thread; takes effect with the next frame.
+    var fecRatio: Double {
+        get { tuning.withLock { $0.fec } }
+        set { tuning.withLock { $0.fec = min(1, max(0, newValue)) } }
+    }
+    private let tuning = OSAllocatedUnfairLock(initialState: (pace: 0.0, fec: 0.0))
+    /// Read by send() once per frame (send() is serial).
+    private var framePace: Double = 0
     private static let paceBurstNs: UInt64 = 1_500_000
     private var paceNextNs: UInt64 = 0
+    /// Parity datagrams sent so far (statistics).
+    private let parityCounter = OSAllocatedUnfairLock(initialState: 0)
+    var paritySent: Int { parityCounter.withLock { $0 } }
+    /// Scratch for one parity datagram's plain body and its sealed form (send() is serial).
+    private var parityBody = UnsafeMutableRawPointer.allocate(byteCount: DD.maxDatagramSize + 64, alignment: 16)
+    private var paritySealed = UnsafeMutableRawPointer.allocate(byteCount: DD.maxDatagramSize + 64, alignment: 16)
 
     /// Waits until `bytes` more may leave without exceeding the pacing rate.
     @inline(__always)
     private func pace(_ bytes: Int) {
-        guard paceBytesPerSecond > 0 else { return }
+        let rate = framePace
+        guard rate > 0 else { return }
         let now = hostTimeNs()
-        paceNextNs = max(paceNextNs, now) &+ UInt64(Double(bytes) * 1e9 / paceBytesPerSecond)
+        paceNextNs = max(paceNextNs, now) &+ UInt64(Double(bytes) * 1e9 / rate)
         let ahead = paceNextNs &- now
         if paceNextNs > now, ahead > Self.paceBurstNs {
             usleep(useconds_t((ahead - Self.paceBurstNs) / 1_000))
@@ -104,11 +123,13 @@ final class UDPVideoSender {
         cancel()
         slots.deallocate()
         lengths.deallocate()
+        parityBody.deallocate()
+        paritySealed.deallocate()
     }
 
     /// Must be called serially (it is, from the encoder's output callback). Returns number of datagrams.
     @discardableResult
-    func send(_ payload: Data) -> Int {
+    func send(_ payload: Data, keyframe: Bool = false) -> Int {
         frameId &+= 1
         let id = frameId
         let chunkPayload = datagramSize - DD.chunkHeaderSize - MediaCrypto.overhead
@@ -123,6 +144,11 @@ final class UDPVideoSender {
         }
         let first = sealer.reserve(count)   // one counter (nonce) per datagram of this frame
         let (slots, lengths, slotSize) = (self.slots, self.lengths, datagramSize)
+        let (paceRate, fec) = tuning.withLock { ($0.pace, $0.fec) }
+        framePace = paceRate
+        // Keyframes are what a receiver recovers with after a loss: twice the parity (≤ 50 %).
+        let groups = FEC.groups(count: count, ratio: keyframe && fec > 0 ? min(0.5, fec * 2) : fec)
+        let (parityBody, paritySealed) = (self.parityBody, self.paritySealed)
         let (sealer, magic, session, dropFilter) = (self.sealer, self.magic, self.session, self.dropFilter)
 
         socket.withLock { s in
@@ -166,9 +192,49 @@ final class UDPVideoSender {
                             }
                         }
                     }
+                    // XOR parity of interleaved groups (FEC.swift), after the frame's data.
+                    func sendParity() {
+                        guard groups > 0 else { return }
+                        let parityFirst = sealer.reserve(groups)
+                        let out = UnsafeMutableRawBufferPointer(start: paritySealed, count: slotSize + FEC.extraBytes)
+                        let parity = parityBody + (FEC.headerSize - 1)
+                        for g in 0..<groups {
+                            memset(parity, 0, chunkPayload)
+                            var lengthXor: UInt16 = 0
+                            var longest = 0
+                            var i = g
+                            while i < count {
+                                let start = i * chunkPayload
+                                let length = min(chunkPayload, total - start)
+                                FEC.xor(parity, base + start, length)
+                                lengthXor ^= UInt16(truncatingIfNeeded: length)
+                                longest = max(longest, length)
+                                i += groups
+                            }
+                            var h = parityBody
+                            h.storeBytes(of: session, as: UInt8.self); h += 1
+                            h.storeBytes(of: id.littleEndian, toByteOffset: 0, as: UInt32.self); h += 4
+                            h.storeBytes(of: UInt16(truncatingIfNeeded: count).littleEndian, toByteOffset: 0, as: UInt16.self); h += 2
+                            h.storeBytes(of: UInt16(truncatingIfNeeded: g).littleEndian, toByteOffset: 0, as: UInt16.self); h += 2
+                            h.storeBytes(of: UInt16(truncatingIfNeeded: groups).littleEndian, toByteOffset: 0, as: UInt16.self); h += 2
+                            h.storeBytes(of: lengthXor.littleEndian, toByteOffset: 0, as: UInt16.self)
+                            let body = UnsafeRawBufferPointer(start: parityBody, count: FEC.headerSize - 1 + longest)
+                            guard let length = sealer.seal(magic: DD.fecMagic, body, counter: parityFirst + UInt64(g), into: out) else { continue }
+                            if let dropFilter, dropFilter(id, -1 - g) { continue }
+                            self.pace(length)
+                            var iov = iovec(iov_base: paritySealed, iov_len: length)
+                            withUnsafeMutablePointer(to: &iov) { iovPointer in
+                                msg.msg_iov = iovPointer
+                                msg.msg_iovlen = 1
+                                Self.sendOne(fd, &msg)
+                            }
+                        }
+                        self.parityCounter.withLock { $0 += groups }
+                    }
                     guard count >= Self.parallelFrom else {
                         seal(0, count)
                         transmit(0, count)
+                        sendParity()
                         return
                     }
                     // This thread seals and sends the first batch itself while the workers start up
@@ -191,10 +257,11 @@ final class UDPVideoSender {
                         transmit(b * batch, min(b * batch + batch, count))
                     }
                     workers.wait()   // nothing may touch `raw` or the slots after this returns
+                    sendParity()
                 }
             }
         }
-        return count
+        return count + groups
     }
 
     /// The interface queue can briefly be full during a large burst (ENOBUFS): retry for up to ~2 ms

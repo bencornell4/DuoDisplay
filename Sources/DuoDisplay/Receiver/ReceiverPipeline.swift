@@ -8,6 +8,7 @@ struct ReceiverStats {
     var latencyMaxMs: Double?
     var lost: Int
     var keyframeRequests: Int
+    var fecRecovered: Int = 0
 
     var line: String {
         var s = String(format: "%.0f fps · %.1f Mbit/s", fps, mbps)
@@ -15,6 +16,7 @@ struct ReceiverStats {
             s += String(format: " · capture→frame avg %.1f ms (max %.1f)", latencyMs, latencyMaxMs ?? latencyMs)
         }
         s += " · Verluste \(lost) · Keyframe-Anfragen \(keyframeRequests)"
+        if fecRecovered > 0 { s += " · FEC repaired \(fecRecovered)" }
         return s
     }
 }
@@ -28,6 +30,8 @@ final class ReceiverPipeline {
         var clockOffsetNs: Int64 = 0   // sender clock − receiver clock
         var hasClock = false
         var sendControl: ((ControlMessage) -> Void)?
+        /// Not over Thunderbolt: wait longer for a stalled frame (FrameAssembler.staleAfterNs).
+        var patient = false
     }
 
     let renderer: VideoRenderer
@@ -71,6 +75,11 @@ final class ReceiverPipeline {
         }
     }
 
+    /// Any thread: the stream runs over Wi-Fi / Ethernet (true) or Thunderbolt (false).
+    func setNetworkLink(_ network: Bool) {
+        shared.withLock { $0.patient = network }
+    }
+
     func deactivate() {
         shared.withLock {
             $0.active = false
@@ -88,7 +97,7 @@ final class ReceiverPipeline {
     // MARK: Receive thread
 
     func handle(_ buf: UnsafeRawBufferPointer) {
-        guard buf.count > DD.chunkHeaderSize, buf[0] == DD.magic else { return }
+        guard buf.count > DD.chunkHeaderSize, buf[0] == DD.magic || buf[0] == DD.fecMagic else { return }
         let (active, session) = shared.withLock { ($0.active, $0.session) }
         guard active, buf[1] == session else { return }
         if currentSession != session {
@@ -99,16 +108,21 @@ final class ReceiverPipeline {
         }
         statBytes += buf.count
         frameArrivalNs = hostTimeNs()
-        assembler.ingest(buf, now: frameArrivalNs)
+        if buf[0] == DD.fecMagic {
+            assembler.ingestParity(buf, now: frameArrivalNs)
+        } else {
+            assembler.ingest(buf, now: frameArrivalNs)
+        }
     }
 
     func tick() {
         let now = hostTimeNs()
         guard now &- lastTickNs > 5_000_000 else { return }
         lastTickNs = now
+        let (active, patient) = shared.withLock { ($0.active, $0.patient) }
+        assembler.staleAfterNs = patient ? 150_000_000 : 50_000_000
         assembler.expireStale(now: now)
 
-        let active = shared.withLock { $0.active }
         // Nothing decodable yet (e.g. the very first keyframe got lost while the screen is idle).
         if active && renderer.waitingForKeyframe && now &- lastKeyframeRequestNs > 300_000_000 {
             requestKeyframe()
@@ -167,7 +181,8 @@ final class ReceiverPipeline {
             latencyMs: lat.count > 0 ? lat.sum / Double(lat.count) : nil,
             latencyMaxMs: lat.count > 0 ? lat.max : nil,
             lost: statLost,
-            keyframeRequests: statKeyframeRequests)
+            keyframeRequests: statKeyframeRequests,
+            fecRecovered: assembler.takeRecovered())
         statFrames = 0; statBytes = 0
         statLost = 0; statKeyframeRequests = 0
         guard active else { return }
@@ -179,6 +194,8 @@ final class ReceiverPipeline {
         msg.latencyMs = stats.latencyMs
         msg.latencyMaxMs = stats.latencyMaxMs
         msg.lost = stats.lost
+        msg.fecRecovered = stats.fecRecovered
+        msg.keyframeRequests = stats.keyframeRequests
         shared.withLock { $0.sendControl }?(msg)
     }
 }
