@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DuoDisplay benchmark page</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 16px -apple-system, Helvetica, sans-serif; overflow: hidden; }
+  #flash { position: fixed; left: 0; top: 0; width: 50vw; height: 50vh; background: #000; }
+  #clock { position: fixed; right: 2vw; top: 2vh; font: 700 9vh ui-monospace, Menlo, monospace; }
+  #frames { position: fixed; right: 2vw; top: 14vh; font: 700 5vh ui-monospace, Menlo, monospace; color: #8cf; }
+  #help { position: fixed; left: 2vw; bottom: 2vh; color: #999; max-width: 46vw; line-height: 1.4; }
+  #pattern { position: fixed; right: 0; bottom: 0; width: 50vw; height: 50vh; background: #fff; color: #000; padding: 1vh 1vw; box-sizing: border-box; display: none; }
+  #pattern p { margin: 0.3em 0; }
+  .lines { height: 40px; background: repeating-linear-gradient(90deg, #000 0 1px, #fff 1px 2px); }
+  .grad { height: 30px; background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f); }
+  .gray { height: 30px; background: linear-gradient(90deg, #000, #fff); }
+  #scroll { position: fixed; left: 2vw; top: 55vh; width: 46vw; height: 30vh; overflow: hidden; color: #ddd; display: none; }
+</style>
+</head>
+<body>
+<div id="flash"></div>
+<div id="clock">0.000</div>
+<div id="frames">frame 0</div>
+<div id="pattern">
+  <p style="font-size:9px">9 px: The quick brown fox jumps over the lazy dog 0123456789</p>
+  <p style="font-size:11px">11 px: The quick brown fox jumps over the lazy dog 0123456789</p>
+  <p style="font-size:13px">13 px: The quick brown fox jumps over the lazy dog 0123456789</p>
+  <p style="font-size:16px">16 px: The quick brown fox jumps over the lazy dog 0123456789</p>
+  <div class="lines"></div><div class="grad"></div><div class="gray"></div>
+  <p style="font-size:13px;color:#d00">red text on white · <span style="color:#00c">blue text</span> · <span style="background:#00c;color:#ff0">yellow on blue</span></p>
+</div>
+<div id="scroll"></div>
+<div id="help">
+  <b>Space / any key</b>: the top-left square flips black ↔ white (film the Studio keyboard and the Air screen at 240 fps,
+  count frames from key-down to flip). <b>P</b>: static quality pattern (screenshot on both Macs).
+  <b>S</b>: scrolling text (load test). The clock and frame counter make dropped / repeated frames visible on video.
+</div>
+<script>
+  const flash = document.getElementById('flash');
+  const clock = document.getElementById('clock');
+  const frames = document.getElementById('frames');
+  const pattern = document.getElementById('pattern');
+  const scroll = document.getElementById('scroll');
+  let white = false, n = 0, scrolling = false, offset = 0;
+  scroll.innerText = Array.from({length: 400}, (_, i) => `${i} The quick brown fox jumps over the lazy dog while the stream keeps up.`).join('\n');
+  document.addEventListener('keydown', e => {
+    if (e.key === 'p' || e.key === 'P') { pattern.style.display = pattern.style.display === 'block' ? 'none' : 'block'; return; }
+    if (e.key === 's' || e.key === 'S') { scrolling = !scrolling; scroll.style.display = scrolling ? 'block' : 'none'; return; }
+    white = !white;
+    flash.style.background = white ? '#fff' : '#000';   // changes on the next frame after the key event
+  });
+  function tick(t) {
+    n++;
+    clock.textContent = (t / 1000).toFixed(3);
+    frames.textContent = 'frame ' + n;
+    if (scrolling) { offset = (offset + 3) % 6000; scroll.scrollTop = offset; }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>
