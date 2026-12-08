@@ -100,6 +100,11 @@ stamp_sdk "$APP/Contents/MacOS/DuoDisplay"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP/Contents/Info.plist"
 # UPDATE_REPO=owner/repo: "Check for Updates" uses that repository's releases (a fork's own builds).
+# Default for a fork checkout (a git remote named "fork"): its own releases. Otherwise a local build
+# would offer upstream's releases, which the updater then rejects (different signature).
+if [[ -z "${UPDATE_REPO:-}" && -z "${RELEASE:-}" ]] && FORK_URL="$(git remote get-url fork 2>/dev/null)"; then
+    UPDATE_REPO="$(sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##' <<< "$FORK_URL")"
+fi
 [[ -n "${UPDATE_REPO:-}" ]] && plutil -replace DDUpdateRepository -string "$UPDATE_REPO" "$APP/Contents/Info.plist"
 [[ -n "${VERSION:-}" ]] && plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 [[ -n "${BUILD_NUMBER:-}" ]] && plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Contents/Info.plist"

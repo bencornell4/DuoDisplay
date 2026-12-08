@@ -43,6 +43,9 @@ struct StreamSettings {
     var adaptiveNetwork: Bool = true
     /// Thunderbolt: the same controller, starting at the full bitrate (HEVC / H.264 only).
     var adaptiveThunderbolt: Bool = false
+    /// Without Thunderbolt, prefer Apple's direct Wi-Fi link between Macs (AWDL) over the router.
+    /// Needs the same setting on the iMac.
+    var peerToPeer: Bool = false
 
     /// Edge of the receiver's screen that faces this Mac.
     var receiverEdge: ScreenEdge { receiverOnRight ? .left : .right }
@@ -65,11 +68,14 @@ final class SenderSession: ObservableObject {
         let endpoint: NWEndpoint
         let thunderboltInterface: NWInterface?
         let otherInterfaces: [String]
+        /// The direct Wi-Fi link (awdl0) the iMac was also found on, if any.
+        var peerToPeerInterface: NWInterface? = nil
         var id: String { name }
 
         static func == (a: Receiver, b: Receiver) -> Bool {
             a.name == b.name && a.thunderboltInterface?.name == b.thunderboltInterface?.name
                 && a.otherInterfaces == b.otherInterfaces
+                && a.peerToPeerInterface?.name == b.peerToPeerInterface?.name
         }
     }
 
@@ -288,7 +294,8 @@ final class SenderSession: ObservableObject {
 
     private func startBrowsing() {
         let params = NWParameters()
-        params.includePeerToPeer = false
+        params.includePeerToPeer = settingsProvider().peerToPeer
+        browsingPeerToPeer = params.includePeerToPeer
         let browser = NWBrowser(for: .bonjour(type: DD.bonjourType, domain: nil), using: params)
         browser.browseResultsChangedHandler = { [weak self] results, _ in self?.update(results) }
         browser.stateUpdateHandler = { [weak self] state in
@@ -311,15 +318,18 @@ final class SenderSession: ObservableObject {
         for result in results {
             guard case let .service(name, _, _, _) = result.endpoint, name != ownName else { continue }
             let tb = result.interfaces.first { NetInfo.isThunderbolt($0.name, tbNames: tbNames) }
+            let p2p = result.interfaces.first { Net.isPeerToPeer($0) }
             let others = result.interfaces.map(\.name).filter { $0 != tb?.name }
             if let existing = byName[name] {
                 byName[name] = Receiver(name: name,
                                         endpoint: existing.thunderboltInterface != nil ? existing.endpoint : result.endpoint,
                                         thunderboltInterface: existing.thunderboltInterface ?? tb,
-                                        otherInterfaces: Array(Set(existing.otherInterfaces + others)).sorted())
+                                        otherInterfaces: Array(Set(existing.otherInterfaces + others)).sorted(),
+                                        peerToPeerInterface: existing.peerToPeerInterface ?? p2p)
             } else {
                 byName[name] = Receiver(name: name, endpoint: result.endpoint,
-                                        thunderboltInterface: tb, otherInterfaces: others.sorted())
+                                        thunderboltInterface: tb, otherInterfaces: others.sorted(),
+                                        peerToPeerInterface: p2p)
             }
         }
         let sorted = byName.values.sorted { $0.name < $1.name }
@@ -361,8 +371,12 @@ final class SenderSession: ObservableObject {
         modeBox.withLock { $0 = initialMode }
         phase = .connecting(receiver.name)
 
+        // Thunderbolt first; else, if wanted and found there, the direct Wi-Fi link; else the router.
+        let direct = settings.peerToPeer && receiver.thunderboltInterface == nil ? receiver.peerToPeerInterface : nil
+        if let direct { ddLog.notice("Connecting to \(receiver.name, privacy: .public) over the direct Wi-Fi link (\(direct.name, privacy: .public))") }
         let connection = NWConnection(to: receiver.endpoint,
-                                      using: Net.tcpParameters(requiredInterface: receiver.thunderboltInterface))
+                                      using: Net.tcpParameters(requiredInterface: receiver.thunderboltInterface ?? direct,
+                                                               peerToPeer: settings.peerToPeer))
         let channel = ControlChannel(connection: connection, queue: controlQueue)
         // Only a user-initiated connection may pair (that needs the user on both Macs anyway).
         let handshake = ClientHandshake(channel: channel, allowPairing: !isAuto)
@@ -870,6 +884,24 @@ final class SenderSession: ObservableObject {
     static var networkPaceCeilingMbps: Double {
         let v = UserDefaults.standard.double(forKey: "net.paceMbps"); return v > 0 ? v : 200
     }
+    /// " via awdl0 (direct Wi-Fi)" etc. for the stream log line.
+    private static func viaNote(_ interface: NWInterface?) -> String {
+        guard let interface else { return "" }
+        return " via \(interface.name)" + (Net.isPeerToPeer(interface) ? " (direct Wi-Fi)" : "")
+    }
+
+    /// Main thread: the direct Wi-Fi link setting changed – browse there too (or not) and reconnect.
+    func peerToPeerChanged() {
+        settings = settingsProvider()
+        guard settings.peerToPeer != browsingPeerToPeer else { return }
+        browser?.cancel()
+        startBrowsing()
+        if isConnected, let receiver = receivers.first(where: { $0.name == receiverName }) {
+            connect(to: receiver, initialMode: mode, isAuto: true)
+        }
+    }
+    private var browsingPeerToPeer = false
+
     /// Low-latency rate control without Thunderbolt. On unless `net.llrc -bool false` (for tuning).
     static var networkLowLatencyRateControl: Bool {
         UserDefaults.standard.object(forKey: "net.llrc") as? Bool ?? true
@@ -905,9 +937,9 @@ final class SenderSession: ObservableObject {
                 c.paceCeilingMbps = Self.networkPaceCeilingMbps
                 c.fecAvailable = receiverFEC
                 adaptation = c
-                codecNote += " · network mode, adaptive ≤\(Int(bitrate)) Mbit/s" + (receiverFEC ? ", FEC" : "")
+                codecNote += " · network mode\(Self.viaNote(interface)), adaptive ≤\(Int(bitrate)) Mbit/s" + (receiverFEC ? ", FEC" : "")
             } else {
-                codecNote += " · network mode, ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
+                codecNote += " · network mode\(Self.viaNote(interface)), ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
             }
         } else if settings.adaptiveThunderbolt && !codec.isIntraOnly {
             // Thunderbolt is normally clean: start at the full bitrate and only back off when the

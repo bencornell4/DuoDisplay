@@ -4,7 +4,9 @@ import CryptoKit
 
 enum Net {
     /// TCP parameters tuned for a tiny, latency-sensitive control channel.
-    static func tcpParameters(requiredInterface: NWInterface?) -> NWParameters {
+    /// `peerToPeer`: also over Apple's direct Wi-Fi link between Macs (AWDL, awdl0 – what AirDrop
+    /// and Sidecar use), not only through the router. Always on for a required AWDL interface.
+    static func tcpParameters(requiredInterface: NWInterface?, peerToPeer: Bool = false) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
@@ -14,9 +16,19 @@ enum Net {
         tcp.connectionTimeout = 5
         let params = NWParameters(tls: nil, tcp: tcp)
         params.serviceClass = .interactiveVideo
-        params.includePeerToPeer = false
+        params.includePeerToPeer = peerToPeer || isPeerToPeer(requiredInterface)
         if let requiredInterface { params.requiredInterface = requiredInterface }
         return params
+    }
+
+    /// Apple's direct Mac-to-Mac Wi-Fi link (AWDL).
+    static func isPeerToPeer(_ interface: NWInterface?) -> Bool { interface?.name.hasPrefix("awdl") ?? false }
+
+    /// Lets a BSD socket send and receive on restricted interfaces such as AWDL (SO_RECV_ANYIF,
+    /// private in the SDK; what NWParameters.includePeerToPeer sets). Harmless otherwise.
+    static func allowPeerToPeer(socket fd: Int32) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 }
 

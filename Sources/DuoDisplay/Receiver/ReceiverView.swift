@@ -131,6 +131,10 @@ struct ReceiverView: View {
                      ? "No tearing: each frame waits for the iMac’s next refresh, ~8 ms later on average."
                      : "Frames appear immediately: slightly faster, but fast motion shows tearing.")
             }
+            Toggle(isOn: $service.peerToPeer) {
+                Text("Direct Wi-Fi link (experimental)")
+                Text("Lets the MacBook connect straight to this Mac over Wi-Fi, like Sidecar, instead of through the router. Turn it on on the MacBook too.")
+            }
             if service.isConnected && service.mode == .display && !service.statsLine.isEmpty {
                 LabeledContent("Stats") { StatsText(text: service.statsLine) }
             }

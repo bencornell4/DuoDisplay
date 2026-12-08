@@ -48,7 +48,7 @@ final class AudioSender {
     init(host: NWEndpoint.Host, port: UInt16, kind: AudioStreamKind, interface: NWInterface?, sealer: MediaSealer) {
         let params = NWParameters.udp
         params.serviceClass = .interactiveVoice
-        params.includePeerToPeer = false
+        params.includePeerToPeer = Net.isPeerToPeer(interface)
         if let interface { params.requiredInterface = interface }
         self.kind = kind
         self.sealer = sealer

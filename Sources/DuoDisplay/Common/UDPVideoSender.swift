@@ -103,6 +103,7 @@ final class UDPVideoSender {
         setInt(SOL_SOCKET, SO_NOSIGPIPE, 1)
         setInt(SOL_SOCKET, SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_VI)   // like .interactiveVideo
         setInt(SOL_SOCKET, SO_SNDBUF, Int32(4 << 20))
+        Net.allowPeerToPeer(socket: fd)   // bound to awdl0 when streaming over the direct Wi-Fi link
         if let interface {
             let index = Int32(interface.index)
             if family == AF_INET6 { setInt(IPPROTO_IPV6, IPV6_BOUND_IF, index) } else { setInt(IPPROTO_IP, IP_BOUND_IF, index) }

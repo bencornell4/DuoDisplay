@@ -31,6 +31,7 @@ final class UDPReceiver {
 
         var no: Int32 = 0
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
+        Net.allowPeerToPeer(socket: fd)   // datagrams may come over the direct Wi-Fi link (AWDL)
         var size: Int32 = 8 << 20
         while size >= 256 << 10 {
             if setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size)) == 0 { break }

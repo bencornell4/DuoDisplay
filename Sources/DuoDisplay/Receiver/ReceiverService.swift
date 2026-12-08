@@ -42,6 +42,19 @@ final class ReceiverService: ObservableObject {
             renderer.presenter.vsync = vsync
         }
     }
+    /// Also reachable over Apple's direct Wi-Fi link between Macs (AWDL), without the router.
+    /// Off by default: advertising there makes the Wi-Fi radio visit the AWDL channel now and then.
+    @Published var peerToPeer: Bool = UserDefaults.standard.bool(forKey: "receiver.peerToPeer") {
+        didSet {
+            guard peerToPeer != oldValue else { return }
+            UserDefaults.standard.set(peerToPeer, forKey: "receiver.peerToPeer")
+            ddLog.notice("Direct Wi-Fi link \(self.peerToPeer ? "on" : "off", privacy: .public): restarting the listener")
+            // A running connection stays; only how this Mac is found and reached changes.
+            listener?.cancel()
+            listener = nil
+            if started { startListener() }
+        }
+    }
     /// The MacBook this iMac is paired with – the only one that may connect.
     @Published private(set) var pairedName: String?
     /// ⌃⌥⌘P: show the MacBook's main screen as picture-in-picture in "Normal Use" (remembered).
@@ -222,7 +235,7 @@ final class ReceiverService: ObservableObject {
 
     private func startListener() {
         do {
-            let listener = try NWListener(using: Net.tcpParameters(requiredInterface: nil))
+            let listener = try NWListener(using: Net.tcpParameters(requiredInterface: nil, peerToPeer: peerToPeer))
             listener.service = NWListener.Service(name: name, type: DD.bonjourType)
             listener.newConnectionHandler = { [weak self] connection in
                 DispatchQueue.main.async { self?.accept(connection) }

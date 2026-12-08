@@ -19,6 +19,7 @@ enum SenderDefaults {
             "sender.displayWhenNoInput": true,
             "net.adaptive": true,
             "sender.adaptiveThunderbolt": false,
+            "net.peerToPeer": false,
         ])
     }
 
@@ -39,7 +40,8 @@ enum SenderDefaults {
             remoteControl: d.bool(forKey: "sender.remoteControl"),
             displayWhenNoInput: d.bool(forKey: "sender.displayWhenNoInput"),
             adaptiveNetwork: d.bool(forKey: "net.adaptive"),
-            adaptiveThunderbolt: d.bool(forKey: "sender.adaptiveThunderbolt"))
+            adaptiveThunderbolt: d.bool(forKey: "sender.adaptiveThunderbolt"),
+            peerToPeer: d.bool(forKey: "net.peerToPeer"))
     }
 }
 
@@ -77,6 +79,7 @@ struct SenderView: View {
     @AppStorage("sender.displayWhenNoInput") private var displayWhenNoInput = true
     @AppStorage("net.adaptive") private var adaptiveNetwork = true
     @AppStorage("sender.adaptiveThunderbolt") private var adaptiveThunderbolt = false
+    @AppStorage("net.peerToPeer") private var peerToPeer = false
 
     let onBack: () -> Void
 
@@ -124,6 +127,7 @@ struct SenderView: View {
         .onChange(of: bitrate) { session.settingsChanged() }
         .onChange(of: adaptiveNetwork) { session.settingsChanged() }
         .onChange(of: adaptiveThunderbolt) { session.settingsChanged() }
+        .onChange(of: peerToPeer) { session.peerToPeerChanged() }
         .onChange(of: localCursor) { session.settingsChanged() }
         .onChange(of: receiverRight) { session.settingsChanged(); session.sendEdgeConfig() }
         .onChange(of: edgeSwitch) { session.sendEdgeConfig() }
@@ -301,6 +305,10 @@ struct SenderView: View {
                 Text(isProRes
                      ? "Not used with ProRes, which sets its own data rate. Applies when HEVC or H.264 is used."
                      : "Starts at the full bitrate and lowers it only if the cable link gets congested.")
+            }
+            Toggle(isOn: $peerToPeer) {
+                Text("Direct Wi-Fi link (experimental)")
+                Text("Without Thunderbolt, connect straight to the iMac over Wi-Fi, like Sidecar, instead of through the router. Best when both Macs are in the same room. Turn it on on the iMac too.")
             }
             Toggle(isOn: $localCursor) {
                 Text("Draw pointer locally")
