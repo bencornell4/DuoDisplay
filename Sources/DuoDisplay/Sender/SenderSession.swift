@@ -35,6 +35,14 @@ struct StreamSettings {
     /// there), cross the screen edge, control it through the picture-in-picture window. Off: only
     /// this Mac starts the Second Display mode, and the iMac's input is used only there.
     var remoteControl: Bool = true
+    /// Without a keyboard or mouse of its own (LocalInput), reconnect in Second Display mode, so the
+    /// iMac's screen, keyboard and trackpad are this Mac's – otherwise it would be unreachable.
+    var displayWhenNoInput: Bool = true
+    /// Wi-Fi / Ethernet: bitrate, pacing and FEC follow the link (NetworkAdaptation). Off: the
+    /// fixed 1.5.0.x network mode. Stored as `net.adaptive` (also set by scripts/wifi-sweep.sh).
+    var adaptiveNetwork: Bool = true
+    /// Thunderbolt: the same controller, starting at the full bitrate (HEVC / H.264 only).
+    var adaptiveThunderbolt: Bool = false
 
     /// Edge of the receiver's screen that faces this Mac.
     var receiverEdge: ScreenEdge { receiverOnRight ? .left : .right }
@@ -111,6 +119,8 @@ final class SenderSession: ObservableObject {
     /// Tuning: `defaults write …` then post "local.duodisplay.retune" (scripts/wifi-sweep.sh) to
     /// restart the stream with the new settings without opening the settings window.
     private var retuneObserver: NSObjectProtocol?
+    /// The first input event of a stream was logged (diagnosis: does the iMac's input arrive?).
+    private let inputSeenBox = OSAllocatedUnfairLock(initialState: false)
 
     var isConnected: Bool { if case .connected = phase { return true } else { return false } }
     var isBusy: Bool {
@@ -324,7 +334,14 @@ final class SenderSession: ObservableObject {
         if settingsProvider().thunderboltOnly && receiver.thunderboltInterface == nil { return }
         lastAutoAttempt = Date()
         // After a re-plug / restart start in normal mode – the iMac only becomes a display on request.
-        connect(to: receiver, initialMode: .local, isAuto: true)
+        // Unless this Mac has no keyboard or mouse: then the iMac is its only way in (headless Mac
+        // mini / Studio), so reconnect straight into display mode.
+        var initialMode: LinkMode = .local
+        if settingsProvider().displayWhenNoInput && !LocalInput.isPresent {
+            ddLog.notice("No keyboard or mouse on this Mac: reconnecting to \(name, privacy: .public) in display mode")
+            initialMode = .display
+        }
+        connect(to: receiver, initialMode: initialMode, isAuto: true)
     }
 
     // MARK: Connection
@@ -444,6 +461,9 @@ final class SenderSession: ObservableObject {
         channel.onBinary = { [weak self] kind, data in
             guard let self, handshake.isAuthenticated, kind == .inputEvent,
                   self.modeBox.withLock({ $0 }) == .display || self.edgeBox.withLock({ $0 }) else { return }
+            if self.inputSeenBox.withLock({ seen in defer { seen = true }; return !seen }) {
+                ddLog.notice("Input from the iMac is arriving (Accessibility here: \(Permissions.accessibilityGranted ? "granted" : "NOT granted – events are dropped", privacy: .public))")
+            }
             self.injector.handle(data)
         }
         injector.onEdgeExit = { [weak self, weak channel] fraction, eventTime, info in
@@ -717,6 +737,10 @@ final class SenderSession: ObservableObject {
             return
         }
         settings = settingsProvider()
+        inputSeenBox.withLock { $0 = false }
+        if !Permissions.accessibilityGranted {
+            ddLog.error("Accessibility is not granted: the iMac's keyboard and trackpad cannot control this Mac")
+        }
 
         // By default the virtual display runs at the receiver's refresh rate. 120 Hz on a 60 Hz iMac
         // saves at most a few ms, but doubles what the MacBook has to draw, capture and encode
@@ -756,6 +780,7 @@ final class SenderSession: ObservableObject {
                 pixelWidth: displayW, pixelHeight: displayH, pointWidth: pointW, pointHeight: pointH,
                 refreshRate: fps, hiDPI: hiDPI, placeRight: settings.receiverOnRight) else {
                 statsLine = "Could not create the virtual display."
+                ddLog.error("Could not create the virtual display \(displayW)×\(displayH) px, \(pointW)×\(pointH) pt, hiDPI \(hiDPI)")
                 return
             }
             display = created
@@ -772,6 +797,7 @@ final class SenderSession: ObservableObject {
                 receiverProRes: info.proRes == true, receiverFEC: (info.fec ?? 0) >= FEC.version)
         } catch {
             statsLine = error.localizedDescription
+            ddLog.error("Stream setup failed (\(width)×\(height)): \(error.localizedDescription, privacy: .public)")
             stopStream()
             return
         }
@@ -779,6 +805,7 @@ final class SenderSession: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.pipelineBox.withLock({ $0 }) === pipeline else { return }
                 self.statsLine = "Screen capture stopped: \(error.localizedDescription)"
+                ddLog.error("Screen capture stopped: \(error.localizedDescription, privacy: .public)")
             }
         }
         pipelineBox.withLock { $0 = pipeline }
@@ -828,6 +855,7 @@ final class SenderSession: ObservableObject {
                 await MainActor.run {
                     guard self.pipelineBox.withLock({ $0 }) === pipeline else { return }
                     self.stopStream()
+                    ddLog.error("Screen capture failed to start: \(error.localizedDescription, privacy: .public)")
                     self.statsLine = "Screen capture failed: \(error.localizedDescription). Allow DuoDisplay in System Settings → Privacy & Security → Screen & System Audio Recording."
                 }
             }
@@ -845,11 +873,6 @@ final class SenderSession: ObservableObject {
     /// Low-latency rate control without Thunderbolt. On unless `net.llrc -bool false` (for tuning).
     static var networkLowLatencyRateControl: Bool {
         UserDefaults.standard.object(forKey: "net.llrc") as? Bool ?? true
-    }
-    /// Adaptive bitrate, pacing and FEC without Thunderbolt (NetworkAdaptation). On unless
-    /// `defaults write <bundle id> net.adaptive -bool false` (then: the fixed 1.5.0.x network mode).
-    static var networkAdaptive: Bool {
-        UserDefaults.standard.object(forKey: "net.adaptive") as? Bool ?? true
     }
 
     /// Encoder + sender for a stream: the chosen codec, falling back to HEVC where ProRes cannot work.
@@ -874,7 +897,7 @@ final class SenderSession: ObservableObject {
             bitrate = min(bitrate, Self.networkMaxBitrateMbps)
             paceMbps = min(max(bitrate * 3, 60), Self.networkPaceCeilingMbps)
             lowLatency = Self.networkLowLatencyRateControl
-            if Self.networkAdaptive {
+            if settings.adaptiveNetwork {
                 var c = NetworkAdaptation.Config()
                 c.ceilingMbps = bitrate
                 c.startMbps = min(bitrate, c.startMbps)
@@ -886,6 +909,20 @@ final class SenderSession: ObservableObject {
             } else {
                 codecNote += " · network mode, ≤\(Int(bitrate)) Mbit/s, paced \(Int(paceMbps)) Mbit/s"
             }
+        } else if settings.adaptiveThunderbolt && !codec.isIntraOnly {
+            // Thunderbolt is normally clean: start at the full bitrate and only back off when the
+            // receiver reports rising latency or losses. No FEC (a cable does not drop packets) and
+            // pacing far above anything the encoder produces (effectively unpaced, as without
+            // adaptation). ProRes sets its own data rate, so there is nothing to adapt.
+            var c = NetworkAdaptation.Config()
+            c.ceilingMbps = bitrate
+            c.startMbps = bitrate
+            c.floorMbps = min(c.floorMbps, bitrate)
+            c.paceCeilingMbps = 10_000
+            c.paceMinMbps = 1_000
+            c.fecAvailable = false
+            adaptation = c
+            codecNote += " · Thunderbolt, adaptive ≤\(Int(bitrate)) Mbit/s"
         }
         func make(_ codec: VideoCodec) throws -> StreamPipeline {
             try StreamPipeline(codec: codec, width: width, height: height, fps: fps,
